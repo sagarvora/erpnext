@@ -1,7 +1,9 @@
 # Copyright (c) 2025, Frappe Technologies Pvt. Ltd. and contributors
 # For license information, please see license.txt
 
+import ast
 import json
+import math
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -10,6 +12,34 @@ from typing import Any
 import frappe
 from frappe import _
 from frappe.database.operator_map import OPERATOR_MAP
+from frappe.utils.safe_exec import WHITELISTED_SAFE_EVAL_GLOBALS
+
+# Math helpers exposed to calculation formulas. Shared with FormulaCalculator in
+# financial_report_engine.py so that validation and evaluation never drift apart.
+FORMULA_MATH_FUNCTIONS = {
+	"abs": abs,
+	"round": round,
+	"min": min,
+	"max": max,
+	"sum": sum,
+	"sqrt": math.sqrt,
+	"pow": math.pow,
+	"ceil": math.ceil,
+	"floor": math.floor,
+}
+
+# frappe.safe_eval injects these into globals, so formulas may legitimately use
+# them even though we never define them ourselves. The RestrictedPython hooks
+# (_getattr_ etc.) are implementation details and are not user-writable names.
+SAFE_EVAL_BUILTIN_NAMES = frozenset(
+	name for name in WHITELISTED_SAFE_EVAL_GLOBALS if not name.startswith("_")
+)
+
+FORMULA_CALLABLE_NAMES = frozenset(FORMULA_MATH_FUNCTIONS) | SAFE_EVAL_BUILTIN_NAMES
+
+# frappe.safe_eval rejects these outright, but RestrictedPython's compiler does not.
+# Kept in sync with _validate_safe_eval_syntax in frappe/utils/safe_exec.py.
+SAFE_EVAL_BLOCKED_NODES = (ast.NamedExpr, ast.Lambda)
 
 
 def get_formula_field_label(data_source: str) -> str:
@@ -307,43 +337,105 @@ class CalculationFormulaValidator(Validator):
 		formula = self._preprocess_formula(row.calculation_formula)
 		row.calculation_formula = formula
 
-		# Check parentheses
-		if not self._are_parentheses_balanced(formula):
+		# Parse once. A syntax error makes every later check meaningless, so bail out.
+		try:
+			tree = ast.parse(formula, mode="eval")
+		except SyntaxError as e:
 			result.add_error(
 				ValidationIssue(
-					message=_("Formula has unbalanced parentheses"),
+					message=_("Formula has invalid syntax: {0}").format(e.msg),
 					row_idx=row.idx,
 				)
 			)
 			return result
 
-		# Check self-reference
-		available_codes = list(self.reference_codes)
-		refs = extract_reference_codes_from_formula(formula, available_codes)
-		if row.reference_code and row.reference_code in refs:
+		# Compile under the same restricted policy frappe.safe_eval applies at runtime,
+		# so a formula that would be rejected there is caught while it is being edited.
+		compile_error = self._check_restricted_compilation(formula, tree)
+		if compile_error:
+			result.add_error(
+				ValidationIssue(
+					message=_("Formula is not allowed: {0}").format(compile_error),
+					row_idx=row.idx,
+				)
+			)
+			return result
+
+		# RestrictedPython cannot tell a known reference code from a typo, so check the
+		# names ourselves. Anything subtler is left to the engine, which falls back to
+		# zero and logs when a formula misbehaves at runtime.
+		result.merge(self._validate_formula_structure(tree, row))
+
+		return result
+
+	def _validate_formula_structure(self, tree: ast.Expression, row) -> "ValidationResult":
+		"""Check every name in the formula against the known codes and functions.
+
+		Unknown names are reported as warnings; only a self-reference is an error.
+		"""
+		result = ValidationResult()
+
+		available_codes = set(self.reference_codes)
+		called_names = {
+			node.func.id
+			for node in ast.walk(tree)
+			if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+		}
+
+		unknown_functions = set()
+		undefined_codes = set()
+		referenced_codes = set()
+
+		# Names the formula binds for itself, rather than reads from the context. Every
+		# binding form in an expression (walrus, and the loop variables of list, set,
+		# dict and generator comprehensions, including nesting and unpacking) parses as
+		# a Name in Store context, so checking the context covers them all without
+		# tracking individual syntax. Lambda parameters are the one exception, and
+		# safe_eval rejects lambda outright.
+		bound_names = {
+			node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+		}
+
+		for node in ast.walk(tree):
+			if isinstance(node, ast.Name) and node.id not in bound_names:
+				if node.id in called_names:
+					if node.id not in FORMULA_CALLABLE_NAMES:
+						unknown_functions.add(node.id)
+				elif node.id in available_codes:
+					referenced_codes.add(node.id)
+				elif node.id not in FORMULA_CALLABLE_NAMES:
+					undefined_codes.add(node.id)
+
+		# Unknown names are warnings, not errors: safe_eval raises NameError at runtime,
+		# which the engine logs and turns into a zero row. Flagging them on save just
+		# saves the user a trip through the error log to find a typo.
+		if unknown_functions:
+			result.add_warning(
+				ValidationIssue(
+					message=_("Formula uses unknown functions: {0}. Available functions: {1}").format(
+						", ".join(sorted(unknown_functions)),
+						", ".join(sorted(FORMULA_CALLABLE_NAMES)),
+					),
+					row_idx=row.idx,
+				)
+			)
+
+		if undefined_codes:
+			result.add_warning(
+				ValidationIssue(
+					message=_("Formula references undefined codes: {0}").format(
+						", ".join(sorted(undefined_codes))
+					),
+					row_idx=row.idx,
+				)
+			)
+
+		# This one stays an error. Unlike an unknown name it evaluates cleanly, reading
+		# the row's previous value and producing a plausible but wrong number.
+		if row.reference_code and row.reference_code in referenced_codes:
 			result.add_error(
 				ValidationIssue(
 					message=_("Formula references itself ('{0}')").format(row.reference_code),
-					row_idx=row.idx,
-				)
-			)
-
-		# Check undefined references
-		undefined = set(refs) - set(available_codes)
-		if undefined:
-			result.add_error(
-				ValidationIssue(
-					message=_("Formula references undefined codes: {0}").format(", ".join(undefined)),
-					row_idx=row.idx,
-				)
-			)
-
-		# Try to evaluate with dummy values
-		eval_error = self._test_formula_evaluation(formula, available_codes)
-		if eval_error:
-			result.add_error(
-				ValidationIssue(
-					message=_("Formula evaluation error: {0}").format(eval_error),
 					row_idx=row.idx,
 				)
 			)
@@ -357,32 +449,30 @@ class CalculationFormulaValidator(Validator):
 		return formula.strip()
 
 	@staticmethod
-	def _are_parentheses_balanced(formula: str) -> bool:
-		return formula.count("(") == formula.count(")")
+	def _check_restricted_compilation(formula: str, tree: ast.Expression) -> str | None:
+		"""Run the same checks frappe.safe_eval will run at runtime.
 
-	def _test_formula_evaluation(self, formula: str, available_codes: list[str]) -> str | None:
+		Return a readable reason when the formula is rejected, otherwise None.
+		"""
+		from RestrictedPython import compile_restricted
+
+		from frappe.utils.safe_exec import FrappeTransformer
+
+		# compile_restricted accepts a couple of constructs safe_eval rejects outright,
+		# so check for those first. Mirrors _validate_safe_eval_syntax in frappe.
+		if any(isinstance(node, SAFE_EVAL_BLOCKED_NODES) for node in ast.walk(tree)):
+			return _("assignment expressions and lambdas are not supported")
+
 		try:
-			context = {code: 1.0 for code in available_codes}
-			context.update(
-				{
-					"abs": abs,
-					"round": round,
-					"min": min,
-					"max": max,
-					"sum": sum,
-					"sqrt": lambda x: x**0.5,
-					"pow": pow,
-					"ceil": lambda x: int(x) + (1 if x % 1 else 0),
-					"floor": int,
-				}
-			)
-
-			result = frappe.safe_eval(formula, eval_globals=None, eval_locals=context)
-
-			if not isinstance(result, (int, float)):  # noqa: UP038
-				return _("Formula must return a numeric value, got {0}").format(type(result).__name__)
-
+			compile_restricted(formula, filename="<formula>", policy=FrappeTransformer, mode="eval")
 			return None
+		except SyntaxError as e:
+			# compile_restricted raises SyntaxError(tuple_of_messages) for policy
+			# violations, so str(e) would render a tuple repr.
+			reasons = e.args[0] if e.args else None
+			if isinstance(reasons, (list, tuple)):  # noqa: UP038
+				return "; ".join(str(r) for r in reasons)
+			return str(reasons or e)
 		except Exception as e:
 			return str(e)
 
@@ -559,10 +649,38 @@ class FormulaValidator(Validator):
 
 
 def extract_reference_codes_from_formula(formula: str, available_codes: list[str]) -> list[str]:
-	found_codes = []
-	for code in available_codes:
-		# Match complete words only to avoid partial matches
-		pattern = r"\b" + re.escape(code) + r"\b"
-		if re.search(pattern, formula):
-			found_codes.append(code)
-	return found_codes
+	"""Return the reference codes a formula depends on, preserving `available_codes` order."""
+	if not formula:
+		return []
+
+	available = set(available_codes)
+
+	try:
+		tree = ast.parse(formula, mode="eval")
+	except SyntaxError:
+		# An unparseable formula is reported by CalculationFormulaValidator. Fall back to a
+		# word match so dependency ordering still sees the codes it can recognise.
+		found = {code for code in available if re.search(r"\b" + re.escape(code) + r"\b", formula)}
+	else:
+		called_names = {
+			node.func.id
+			for node in ast.walk(tree)
+			if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+		}
+		# Skip names the formula binds itself (comprehension loop variables, walrus
+		# targets); a code shadowed that way is not a real dependency.
+		bound = {
+			node.id
+			for node in ast.walk(tree)
+			if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+		}
+		found = {
+			node.id
+			for node in ast.walk(tree)
+			if isinstance(node, ast.Name)
+			and node.id in available
+			and node.id not in called_names
+			and node.id not in bound
+		}
+
+	return [code for code in available_codes if code in found]

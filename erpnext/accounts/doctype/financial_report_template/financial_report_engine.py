@@ -3,7 +3,6 @@
 
 import ast
 import json
-import math
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from functools import cache, reduce
@@ -29,6 +28,7 @@ from erpnext.accounts.doctype.financial_report_template.financial_report_templat
 	FinancialReportTemplate,
 )
 from erpnext.accounts.doctype.financial_report_template.financial_report_validation import (
+	FORMULA_MATH_FUNCTIONS,
 	AccountFilterValidator,
 	CalculationFormulaValidator,
 	DependencyValidator,
@@ -1313,17 +1313,7 @@ class FormulaCalculator:
 		self.precision = get_currency_precision()
 		self.validator = CalculationFormulaValidator(set(row_data.keys()))
 
-		self.math_functions = {
-			"abs": abs,
-			"round": round,
-			"min": min,
-			"max": max,
-			"sum": sum,
-			"sqrt": math.sqrt,
-			"pow": math.pow,
-			"ceil": math.ceil,
-			"floor": math.floor,
-		}
+		self.math_functions = dict(FORMULA_MATH_FUNCTIONS)
 
 	def evaluate_formula(self, report_row: dict[str, Any]) -> list[float]:
 		validation_result = self.validator.validate(report_row)
@@ -1348,7 +1338,6 @@ class FormulaCalculator:
 		try:
 			context = self._build_context(period_index)
 			result = frappe.safe_eval(formula, context)
-			return flt(result * negation_factor, self.precision)
 
 		except ZeroDivisionError:
 			frappe.log_error(f"Division by zero in formula: {formula}")
@@ -1356,6 +1345,20 @@ class FormulaCalculator:
 		except Exception as e:
 			frappe.log_error(f"Formula evaluation error: {formula} - {e!s}")
 			return 0.0
+
+		# Checked outside the try block on purpose: frappe.throw raises an exception that
+		# the handler above would otherwise swallow back into a zero.
+		# A non-numeric result is a broken formula, not a bad period. flt() would quietly
+		# turn it into 0.0, so a wrong number would reach the statement unnoticed.
+		if isinstance(result, bool) or not isinstance(result, int | float):
+			frappe.throw(
+				_("Formula {0} must return a number, but it returned {1}.").format(
+					frappe.bold(formula), frappe.bold(type(result).__name__)
+				),
+				title=_("Invalid Formula"),
+			)
+
+		return flt(result * negation_factor, self.precision)
 
 	def _build_context(self, period_index: int) -> dict[str, Any]:
 		context = {}
