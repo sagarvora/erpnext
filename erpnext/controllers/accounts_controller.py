@@ -3713,7 +3713,9 @@ def validate_inclusive_tax(tax, doc):
 			# referred row should also be inclusive
 			_on_previous_row_error(tax.row_id)
 		elif tax.charge_type == "On Previous Row Total" and not all(
-			[cint(t.included_in_print_rate) for t in doc.get("taxes")[: cint(tax.row_id)]]
+			# temp: allow oneten mirakl commission row (Actual, non-inclusive); remove once oneten is fixed
+			cint(t.included_in_print_rate) or t.charge_type == "Actual"
+			for t in doc.get("taxes")[: cint(tax.row_id)]
 		):
 			# all rows about the referred tax should be inclusive
 			_on_previous_row_error("1 - %d" % (tax.row_id,))
